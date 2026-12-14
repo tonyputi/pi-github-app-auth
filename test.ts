@@ -7,6 +7,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import piGithubAppAuth, { _internals } from "./index.ts";
 import {
@@ -587,6 +588,73 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 		rmSync(dir, { recursive: true, force: true });
 	}
 	console.log("ok committer attribution");
+}
+
+// --- scheduled installation-token renewal (offline, fake clock) ------------
+{
+	const { refresh, currentToken } = _internals;
+	const minute = 60_000;
+	const retry = 30_000;
+	const config = { clientId: "test-app", installationId: "42", privateKey: "unused" };
+	const calls: boolean[] = [];
+	let response = { token: "initial", expiresAt: new Date(60 * minute).toISOString() };
+	let fail = false;
+	const auth: Parameters<typeof refresh>[0] = async ({ refresh }) => {
+		calls.push(refresh);
+		if (fail) throw new Error("synthetic renewal failure");
+		return response;
+	};
+
+	mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+	const errors = mock.method(console, "error", () => {});
+	const advance = async (ms: number) => {
+		mock.timers.tick(ms);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	};
+	try {
+		await refresh(auth, config);
+		assert.equal(currentToken(), "initial");
+		await advance(55 * minute - 1);
+		assert.deepEqual(calls, [false], "no forced refresh on startup or before the five-minute margin");
+		response = { token: "renewed", expiresAt: new Date(115 * minute).toISOString() };
+		await advance(1);
+		assert.equal(calls[1], true, "scheduled renewal bypasses the provider cache");
+		assert.equal(currentToken(), "renewed");
+
+		await advance(55 * minute - 1);
+		assert.equal(calls.length, 2, "fresh expiry moves the next renewal forward");
+		response = { ...response, token: "stale" };
+		await advance(1);
+		for (let count = 3; count <= 4; count++) {
+			await advance(retry - 1);
+			assert.equal(calls.length, count, "stale expiry cannot trigger an immediate retry");
+			assert.equal(currentToken(), "renewed", "stale response does not replace the usable token");
+			fail = count === 4;
+			await advance(1);
+			assert.equal(calls.length, count + 1, "stale response retries after 30 seconds");
+		}
+
+		await advance(retry - 1);
+		assert.equal(calls.length, 5, "request failure also waits 30 seconds");
+		await advance(1);
+		assert.deepEqual(calls.slice(1), [true, true, true, true, true], "every retry bypasses the provider cache");
+		for (let i = 0; i < 4; i++) await advance(retry);
+		await advance(retry - 1);
+		assert.equal(currentToken(), "renewed", "old token is usable until its final minute");
+		await advance(1);
+		assert.equal(currentToken(), null, "old token is withheld at the one-minute cutoff");
+		const notifications = errors.mock.calls.filter(({ arguments: [message] }) => String(message).startsWith("pi-github-app:"));
+		assert.equal(notifications.length, 1, "one failure notification across consecutive failures");
+
+		fail = false;
+		response = { token: "recovered", expiresAt: new Date(Date.now() + retry + 60 * minute).toISOString() };
+		await advance(retry);
+		assert.equal(currentToken(), "recovered", "successful retry restores token service");
+	} finally {
+		errors.mock.restore();
+		mock.timers.reset();
+	}
+	console.log("ok scheduled installation-token renewal");
 }
 
 console.log("\nall tests passed");
