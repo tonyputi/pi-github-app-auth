@@ -5,6 +5,10 @@
 [![npm downloads](https://img.shields.io/npm/dm/pi-github-app-auth)](https://www.npmjs.com/package/pi-github-app-auth)
 [![license](https://img.shields.io/github/license/tonyputi/pi-github-app-auth)](LICENSE)
 
+<p align="center">
+  <img src="assets/logo.png" alt="pi-github-app-auth mascot" width="200" />
+</p>
+
 **Your Pi agent should authenticate to GitHub as an App — not as you.**
 
 Give [Pi](https://pi.dev) agent-executed `git` and `gh` commands a dedicated GitHub App identity, without changing personal credentials or persistent Git configuration.
