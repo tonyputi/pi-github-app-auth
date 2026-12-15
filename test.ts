@@ -237,7 +237,7 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 		for (const contents of [undefined, "null", "[]", "{broken", "{}"]) {
 			if (contents !== undefined) writeFileSync(credentialsPath(), contents);
 			const registered: ToolDefinition[] = [];
-			const fakePi = { registerTool: (tool: ToolDefinition) => registered.push(tool), registerCommand: () => {} };
+			const fakePi = { registerTool: (tool: ToolDefinition) => registered.push(tool), registerCommand: () => {}, on: () => {} };
 			piGithubAppAuth(fakePi as unknown as ExtensionAPI);
 			const bash = registered.find((tool) => tool.name === "bash");
 			assert.ok(bash, "missing or invalid config must still register protected bash");
@@ -255,6 +255,82 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 		rmSync(dir, { recursive: true, force: true });
 	}
 	console.log("ok fail-closed registration");
+}
+
+// --- registration isolation across reload --------------------------------
+{
+	const keys = ["PI_GITHUB_APP_CLIENT_ID", "PI_GITHUB_APP_INSTALLATION_ID", "PI_GITHUB_APP_PRIVATE_KEY", "PI_CODING_AGENT_DIR"] as const;
+	const keep = keys.map((key) => [key, process.env[key]] as const);
+	for (const key of keys) delete process.env[key];
+	const dir = mkdtempSync(join(tmpdir(), "ghapp-reload-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	let resolveRequest!: (response: Response) => void;
+	const fetchMock = mock.method(globalThis, "fetch", () => new Promise<Response>((resolve) => { resolveRequest = resolve; }));
+	try {
+		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+		saveStoredCredentials({ clientId: "first-test", installationId: "101", privateKey, committerName: "first[bot]", committerEmail: "first@example.test" });
+		const makePi = () => {
+			const handlers = new Map<string, () => void>();
+			let status: ((args: string, ctx: unknown) => Promise<void>) | undefined;
+			const pi = { on: (event: string, handler: () => void) => handlers.set(event, handler), registerTool: () => {}, registerCommand: (_name: string, command: { handler: typeof status }) => { status = command.handler; } };
+			piGithubAppAuth(pi as unknown as ExtensionAPI);
+			return { handlers, status: async () => { let message = ""; await status!("status", { ui: { notify: (text: string) => { message = text; } } }); return message; } };
+		};
+		const first = makePi();
+		assert.match(await first.status(), /first\[bot\]/);
+		for (let i = 0; i < 5000 && fetchMock.mock.calls.length === 0; i++) await new Promise<void>((resolve) => setTimeout(resolve, 1));
+		assert.equal(fetchMock.mock.calls.length, 1, "synthetic token request is intercepted");
+		first.handlers.get("session_shutdown")?.();
+		resolveRequest(new Response(JSON.stringify({ token: "old-token", expires_at: new Date(Date.now() + 3600_000).toISOString() }), { status: 200, headers: { "content-type": "application/json" } }));
+		for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+		rmSync(credentialsPath());
+		const second = makePi();
+		assert.doesNotMatch(await second.status(), /first\[bot\]/, "unconfigured successor must not inherit the previous committer");
+		second.handlers.get("session_shutdown")?.();
+	} finally {
+		fetchMock.mock.restore();
+		for (const [key, value] of keep) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+		rmSync(dir, { recursive: true, force: true });
+	}
+	console.log("ok registration isolation");
+}
+
+// --- late background identity cannot overwrite a successor ----------------
+{
+	const keys = ["PI_GITHUB_APP_CLIENT_ID", "PI_GITHUB_APP_INSTALLATION_ID", "PI_GITHUB_APP_PRIVATE_KEY", "PI_CODING_AGENT_DIR"] as const;
+	const keep = keys.map((key) => [key, process.env[key]] as const);
+	for (const key of keys) delete process.env[key];
+	const dir = mkdtempSync(join(tmpdir(), "ghapp-identity-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	const requests: Array<{ url: string; resolve: (response: Response) => void }> = [];
+	const fetchMock = mock.method(globalThis, "fetch", (url: string | URL | Request) => new Promise<Response>((resolve) => requests.push({ url: String(url), resolve })));
+	const waitFor = async (predicate: () => boolean) => {
+		for (let i = 0; i < 5000 && !predicate(); i++) await new Promise<void>((resolve) => setTimeout(resolve, 1));
+		assert.ok(predicate(), "expected synthetic API request");
+	};
+	const response = (body: object) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+	try {
+		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+		const config = { clientId: "test", installationId: "42", privateKey };
+		saveStoredCredentials(config);
+		const handlers = new Map<string, () => void>();
+		const pi = { on: (event: string, handler: () => void) => handlers.set(event, handler), registerTool: () => {}, registerCommand: () => {} };
+		piGithubAppAuth(pi as unknown as ExtensionAPI);
+		await waitFor(() => requests.some(({ url }) => url.endsWith("/app")) && requests.some(({ url }) => url.endsWith("/access_tokens")));
+		requests.find(({ url }) => url.endsWith("/app"))!.resolve(response({ slug: "old" }));
+		await waitFor(() => requests.some(({ url }) => url.includes("/users/")));
+		handlers.get("session_shutdown")!();
+		saveStoredCredentials({ ...config, committerName: "new[bot]", committerEmail: "new@example.test" });
+		requests.find(({ url }) => url.includes("/users/"))!.resolve(response({ id: 123 }));
+		requests.find(({ url }) => url.endsWith("/access_tokens"))!.resolve(response({ token: "old-token", expires_at: new Date(Date.now() + 3600_000).toISOString() }));
+		for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(loadStoredCredentials().config?.committerName, "new[bot]", "late identity must not overwrite successor credentials");
+	} finally {
+		fetchMock.mock.restore();
+		for (const [key, value] of keep) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+		rmSync(dir, { recursive: true, force: true });
+	}
+	console.log("ok late identity isolation");
 }
 
 // --- parseSubcommand ------------------------------------------------------
@@ -592,7 +668,8 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 
 // --- scheduled installation-token renewal (offline, fake clock) ------------
 {
-	const { refresh, currentToken } = _internals;
+	const state = _internals.createTokenState();
+	const { refresh, currentToken } = state;
 	const minute = 60_000;
 	const retry = 30_000;
 	const config = { clientId: "test-app", installationId: "42", privateKey: "unused" };
@@ -651,10 +728,65 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 		await advance(retry);
 		assert.equal(currentToken(), "recovered", "successful retry restores token service");
 	} finally {
+		state.stop();
 		errors.mock.restore();
 		mock.timers.reset();
 	}
 	console.log("ok scheduled installation-token renewal");
+}
+
+// --- shutdown cancels timers and ignores in-flight renewals -----------------
+{
+	const minute = 60_000;
+	const config = { clientId: "test", installationId: "42", privateKey: "unused" };
+	mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+	const errors = mock.method(console, "error", () => {});
+	const states: ReturnType<typeof _internals.createTokenState>[] = [];
+	const makeState = () => { const state = _internals.createTokenState(); states.push(state); return state; };
+	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+	try {
+		let calls = 0;
+		const auth = async () => ({ token: `token-${++calls}`, expiresAt: new Date(Date.now() + 60 * minute).toISOString() });
+		const first = makeState();
+		await first.refresh(auth, config);
+		mock.timers.tick(55 * minute); await flush();
+		assert.equal(calls, 2, "exactly one renewal runs at the margin");
+		first.stop();
+		mock.timers.tick(60 * minute); await flush();
+		assert.equal(calls, 2, "shutdown cancels the pending timer");
+		assert.equal(first.currentToken(), null);
+
+		for (const outcome of ["resolve", "reject"] as const) {
+			let resolve!: (value: { token: string; expiresAt: string }) => void;
+			let reject!: (reason: Error) => void;
+			const pending = new Promise<{ token: string; expiresAt: string }>((res, rej) => { resolve = res; reject = rej; });
+			const old = makeState();
+			let oldCalls = 0;
+			const request = old.refresh(() => { oldCalls++; return pending; }, config);
+			old.stop();
+			const successor = makeState();
+			await successor.refresh(auth, config);
+			const token = successor.currentToken();
+			if (outcome === "resolve") resolve({ token: "obsolete", expiresAt: new Date(Date.now() + 120 * minute).toISOString() });
+			else reject(new Error("obsolete failure"));
+			await request;
+			assert.equal(old.currentToken(), null, "late completion cannot publish a token");
+			assert.equal(successor.currentToken(), token, "late completion cannot replace successor state");
+			const before = calls;
+			mock.timers.tick(55 * minute); await flush();
+			assert.equal(calls, before + 1, "only the successor renews");
+			assert.equal(oldCalls, 1, "late completion does not schedule a retry");
+			successor.stop();
+			mock.timers.tick(60 * minute); await flush();
+			assert.equal(oldCalls, 1, "late success cannot schedule a later renewal");
+		}
+		assert.equal(errors.mock.calls.length, 0, "late failure is not reported or retried");
+	} finally {
+		for (const state of states) state.stop();
+		errors.mock.restore();
+		mock.timers.reset();
+	}
+	console.log("ok shutdown and late renewal completion");
 }
 
 console.log("\nall tests passed");

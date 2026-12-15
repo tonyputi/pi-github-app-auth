@@ -131,41 +131,51 @@ async function fetchInstallationToken(auth: InstallationAuth, config: GitHubAppC
 	return { token, expiresAtMs };
 }
 
-let cached: CachedToken | null = null;
-let refreshTimer: NodeJS.Timeout | null = null;
-let failureReported = false;
-/** Bot committer identity, resolved when the extension loads. */
-let committer: { name: string; email: string } | null = null;
+function createTokenState() {
+	let cached: CachedToken | null = null;
+	let refreshTimer: NodeJS.Timeout | null = null;
+	let failureReported = false;
+	let active = true;
 
-function scheduleRefresh(auth: InstallationAuth, config: GitHubAppConfig, delayMs: number): void {
-	if (refreshTimer) clearTimeout(refreshTimer);
-	refreshTimer = setTimeout(() => void refresh(auth, config, true), delayMs);
-	refreshTimer.unref();
-}
-
-async function refresh(auth: InstallationAuth, config: GitHubAppConfig, force = false): Promise<void> {
-	try {
-		const next = await fetchInstallationToken(auth, config, force);
-		const delayMs = next.expiresAtMs - REFRESH_MARGIN_MS - Date.now();
-		if (delayMs <= 0 || (cached && next.expiresAtMs <= cached.expiresAtMs)) {
-			throw new Error("installation-token response has a stale expiry");
-		}
-		cached = next;
-		failureReported = false;
-		scheduleRefresh(auth, config, delayMs);
-	} catch (err) {
-		if (!failureReported) {
-			failureReported = true;
-			console.error(`pi-github-app: ${err instanceof Error ? err.message : String(err)} — will retry; agent git/gh commands will fail rather than use personal credentials`);
-		}
-		scheduleRefresh(auth, config, REFRESH_RETRY_MS);
+	function scheduleRefresh(auth: InstallationAuth, config: GitHubAppConfig, delayMs: number): void {
+		if (refreshTimer) clearTimeout(refreshTimer);
+		refreshTimer = setTimeout(() => void refresh(auth, config, true), delayMs);
+		refreshTimer.unref();
 	}
-}
 
-/** The cached token, but never in its final minute (refresh has 5 min of runway). */
-function currentToken(): string | null {
-	if (!cached || Date.now() >= cached.expiresAtMs - SERVE_MARGIN_MS) return null;
-	return cached.token;
+	async function refresh(auth: InstallationAuth, config: GitHubAppConfig, force = false): Promise<void> {
+		try {
+			const next = await fetchInstallationToken(auth, config, force);
+			if (!active) return;
+			const delayMs = next.expiresAtMs - REFRESH_MARGIN_MS - Date.now();
+			if (delayMs <= 0 || (cached && next.expiresAtMs <= cached.expiresAtMs)) {
+				throw new Error("installation-token response has a stale expiry");
+			}
+			cached = next;
+			failureReported = false;
+			scheduleRefresh(auth, config, delayMs);
+		} catch (err) {
+			if (!active) return;
+			if (!failureReported) {
+				failureReported = true;
+				console.error(`pi-github-app: ${err instanceof Error ? err.message : String(err)} — will retry; agent git/gh commands will fail rather than use personal credentials`);
+			}
+			scheduleRefresh(auth, config, REFRESH_RETRY_MS);
+		}
+	}
+
+	/** The cached token, but never in its final minute (refresh has 5 min of runway). */
+	function currentToken(): string | null {
+		if (!cached || Date.now() >= cached.expiresAtMs - SERVE_MARGIN_MS) return null;
+		return cached.token;
+	}
+
+	return {
+		refresh,
+		currentToken,
+		expiry: () => cached?.expiresAtMs,
+		stop: () => { active = false; if (refreshTimer) clearTimeout(refreshTimer); cached = null; },
+	};
 }
 
 /**
@@ -361,17 +371,22 @@ export default function piGithubAppAuth(pi: ExtensionAPI): void {
 	// Computed once at load (regenerated on /reload); the SSH guard covers drift.
 	// Computed even when unconfigured: the env guard is what enforces fail-closed.
 	const countersinks = githubCountersinks();
+	const state = createTokenState();
+	let active = true;
+	let committer: { name: string; email: string } | null = null;
+	pi.on("session_shutdown", () => {
+		active = false;
+		state.stop();
+		committer = null;
+	});
 	if (config) {
 		const appAuth = createAuth(config.clientId, config.privateKey);
-		void refresh(appAuth, config); // token ready long before the agent's first bash call
+		void state.refresh(appAuth, config);
 		if (config.committerName && config.committerEmail) {
 			committer = { name: config.committerName, email: config.committerEmail };
 		} else {
-			// Credential file predates attribution (or env override): resolve the
-			// bot identity in the background and cache it back into the file.
-			// Commits before it lands keep the plain per-machine identity.
 			void resolveCommitterIdentity(appAuth).then((found) => {
-				if (!found) return;
+				if (!found || !active) return;
 				committer = found;
 				if (source === "file") saveStoredCredentials({ ...config, committerName: found.name, committerEmail: found.email });
 			});
@@ -386,7 +401,7 @@ export default function piGithubAppAuth(pi: ExtensionAPI): void {
 		spawnHook: ({ command, cwd, env }) => ({
 			command,
 			cwd,
-			env: agentEnv(env, currentToken(), countersinks, committer),
+			env: agentEnv(env, state.currentToken(), countersinks, committer),
 		}),
 	});
 
@@ -404,8 +419,9 @@ export default function piGithubAppAuth(pi: ExtensionAPI): void {
 				ctx.ui.notify(`github-app-auth: unknown subcommand "${sub}" — try /github-app-auth status or /github-app-auth setup`, "warning");
 				return;
 			}
-			const token = config ? currentToken() : null;
-			const expiry = cached ? new Date(cached.expiresAtMs).toLocaleTimeString() : "—";
+			const token = state.currentToken();
+			const expiresAt = state.expiry();
+			const expiry = expiresAt ? new Date(expiresAt).toLocaleTimeString() : "—";
 			ctx.ui.notify(
 				[
 					config ? "github-app-auth: active (agent bash authenticates as the GitHub App)" : `github-app-auth: NOT active — ${error ?? "not configured"}; agent git/gh fail closed (no personal fallback)`,
@@ -423,4 +439,4 @@ export default function piGithubAppAuth(pi: ExtensionAPI): void {
 }
 
 // Exposed for self-check scripts only; pi itself only uses the default export.
-export const _internals = { agentEnv, githubSshHosts, githubCountersinks, fetchInstallationToken, refresh, currentToken, parseSubcommand, GITHUB_CREDENTIAL_HELPER, GH_SENTINEL };
+export const _internals = { agentEnv, githubSshHosts, githubCountersinks, fetchInstallationToken, createTokenState, parseSubcommand, GITHUB_CREDENTIAL_HELPER, GH_SENTINEL };
