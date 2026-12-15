@@ -1,13 +1,13 @@
+<p align="center">
+  <img src="assets/logo.png" alt="pi-github-app-auth mascot" width="200" />
+</p>
+
 # pi-github-app-auth
 
 [![CI](https://github.com/tonyputi/pi-github-app-auth/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tonyputi/pi-github-app-auth/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/pi-github-app-auth)](https://www.npmjs.com/package/pi-github-app-auth)
 [![npm downloads](https://img.shields.io/npm/dm/pi-github-app-auth)](https://www.npmjs.com/package/pi-github-app-auth)
 [![license](https://img.shields.io/github/license/tonyputi/pi-github-app-auth)](LICENSE)
-
-<p align="center">
-  <img src="assets/logo.png" alt="pi-github-app-auth mascot" width="200" />
-</p>
 
 **Your Pi agent should authenticate to GitHub as an App — not as you.**
 
