@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0 # full history + tags for semantic-release
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: '^26.13.0' # semantic-release 26 requires Node >=26.13
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npm test
