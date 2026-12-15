@@ -18,6 +18,7 @@ import {
 	defaultAppName,
 	exchangeCode,
 	listInstallations,
+	pickInstallation,
 	listenSetup,
 	loadStoredCredentials,
 	manifestFormHtml,
@@ -504,6 +505,106 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 	console.log("ok setup api");
 }
 
+// --- installation discovery (fake clock and intercepted API) -------------
+{
+	const auth = (async () => ({ token: "secret-token" })) as unknown as Parameters<typeof pickInstallation>[1];
+	const ui = { select: async (_title: string, options: string[]) => options[1], input: async () => undefined, confirm: async () => false, notify: () => {} };
+	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 });
+	const one = [{ id: 7, account: { login: "octo" } }];
+	mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+	let responses: Array<() => Promise<Response>> = [];
+	let calls = 0;
+	const clock = mock.method(performance, "now", () => Date.now());
+	const fetchMock = mock.method(globalThis, "fetch", async () => { calls++; return responses.shift()!(); });
+	const step = async (ms: number) => { mock.timers.tick(ms); await flush(); };
+	const start = () => { calls = 0; const result = pickInstallation(ui, auth); void result.catch(() => {}); return result; };
+	try {
+		responses = [async () => new Response("secret-body", { status: 401 })];
+		let result = start();
+		await flush();
+		assert.equal(calls, 1, "auth rejection is immediate");
+		let rejected = false; void result.catch(() => { rejected = true; }); await flush();
+		assert.equal(rejected, true, "auth rejection must not wait for another poll");
+		await assert.rejects(result, (err: Error) => /auth|credential/i.test(err.message) && !/secret/.test(err.message));
+
+		responses = [async () => json([]), async () => json(one)];
+		result = start(); await flush(); await step(5000);
+		assert.equal(await result, "7", "empty response is polled");
+		for (const failure of [
+			async () => { throw new Error("secret-network"); },
+			async () => new Response("secret-body", { status: 500 }),
+			async () => new Response("secret-body", { status: 408 }),
+		]) {
+			responses = [failure, async () => json(one)];
+			result = start(); await flush(); await step(5000);
+			assert.equal(await result, "7", "transient failure recovers");
+		}
+		for (const response of [
+			new Response("secret-body", { status: 403 }),
+			new Response("secret-body", { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+			new Response("secret-body", { status: 429 }),
+			new Response("secret-body", { status: 404 }),
+			json({ secret: "not an installation array" }),
+			json([{ id: 9, account: null }]),
+			new Response("secret-invalid-json", { status: 200 }),
+		]) {
+			responses = [async () => response];
+			result = start(); await flush();
+			let stopped = false; void result.catch(() => { stopped = true; }); await flush();
+			assert.equal(stopped, true, "permanent API errors stop immediately");
+			await assert.rejects(result, (err: Error) => /API/i.test(err.message) && !/secret|authentication|credential/i.test(err.message));
+			assert.equal(calls, 1);
+			assert.equal(fetchMock.mock.calls.at(-1)?.arguments[1]?.signal?.aborted, true, "discard the unread error body");
+		}
+		responses = [async () => json([{ id: 9, account: null }, ...one, { id: 10, account: { name: "enterprise" } }])];
+		assert.equal(await start(), "7", "unsupported installations do not hide usable entries");
+		responses = [async () => json([...one, { id: 8, account: { login: "other" } }])];
+		assert.equal(await start(), "8", "multiple installations use picker");
+		responses = [async () => json([...one, { id: 8, account: { login: "other" } }])];
+		await assert.rejects(pickInstallation({ ...ui, select: async () => undefined }, auth), /cancelled/);
+
+		for (const kind of ["empty", "failure"] as const) {
+			responses = Array.from({ length: 40 }, () => kind === "empty" ? async () => json([]) : async () => { throw new Error("secret-network"); });
+			result = start(); await flush();
+			for (let i = 0; i < 36; i++) await step(5000);
+			await assert.rejects(result, (err: Error) => (kind === "empty" ? /no installation appeared/ : /API|network/i).test(err.message) && !/secret/.test(err.message));
+		}
+		let finish!: (response: Response) => void;
+		responses = [() => new Promise<Response>((resolve) => { finish = resolve; })];
+		result = start(); await flush(); await step(177000);
+		finish(json([])); await flush();
+		await step(2999);
+		let settled = false; void result.catch(() => { settled = true; }); await flush();
+		assert.equal(settled, false, "sleep uses only the remaining budget");
+		await step(1);
+		await assert.rejects(result, /no installation appeared/);
+		assert.equal(calls, 1, "no request starts at the deadline");
+
+		for (const phase of ["fetch", "body"] as const) {
+			let signal: AbortSignal | undefined;
+			// Consume part of the window in a healthy first poll before stalling.
+			let first = true;
+			fetchMock.mock.mockImplementation(async (_url, init) => {
+				if (first) { first = false; return json([]); }
+				signal = init?.signal as AbortSignal;
+				return phase === "fetch" ? await new Promise<Response>(() => {}) : { ok: true, json: () => new Promise(() => {}) } as Response;
+			});
+			result = start(); await flush(); await step(5000); await step(174999);
+			settled = false; void result.catch(() => { settled = true; }); await flush();
+			assert.equal(settled, false, `${phase} is allowed the remaining budget`);
+			await step(1);
+			await assert.rejects(result, /API|network/i);
+			assert.equal(signal?.aborted, true, `${phase} is aborted at deadline`);
+		}
+	} finally {
+		fetchMock.mock.restore();
+		clock.mock.restore();
+		mock.timers.reset();
+	}
+	console.log("ok installation discovery");
+}
+
 // --- setup listener (temporary local sockets, no container runtime) --------
 {
 	const setup = createSetupServer();
@@ -591,6 +692,70 @@ const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, pa
 		}
 	}
 	console.log("ok wizard cancel and invalid setup configuration");
+}
+
+// --- discovery failure preserves existing credentials in the wizard --------
+{
+	const childProcess = (await import("node:child_process")).default;
+	const { syncBuiltinESMExports } = await import("node:module");
+	const keys = ["PI_CODING_AGENT_DIR", "PI_GITHUB_APP_SETUP_HOST", "PI_GITHUB_APP_SETUP_PORT", "PI_GITHUB_APP_SETUP_PUBLIC_URL"] as const;
+	const keep = keys.map((key) => [key, process.env[key]] as const);
+	const dir = mkdtempSync(join(tmpdir(), "ghapp-wizard-"));
+	const originalFetch = globalThis.fetch;
+	const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+	let opens = 0;
+	let callback: Promise<void> | undefined;
+	const browserMock = mock.method(childProcess, "execFile", (() => { opens++; return {} as never; }) as unknown as typeof childProcess.execFile);
+	syncBuiltinESMExports();
+	const requests: string[] = [];
+	const fetchMock = mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+		const url = String(input);
+		requests.push(url);
+		if (url === "https://api.github.com/app-manifests/test-code/conversions") {
+			return new Response(JSON.stringify({ slug: "test-app", client_id: "test-client", pem: privateKey }));
+		}
+		if (url === "https://api.github.com/app/installations") return new Response("synthetic rejection", { status: 401 });
+		throw new Error("unexpected API request");
+	});
+	try {
+		for (const key of keys) delete process.env[key];
+		process.env.PI_CODING_AGENT_DIR = dir;
+		const original = "existing credential bytes\n";
+		writeFileSync(credentialsPath(), original);
+		const ui = {
+			select: async () => "Personal account",
+			input: async () => "test-app",
+			confirm: async () => false,
+			notify: (message: string) => {
+				if (!message.includes("opening the pre-filled App form")) return;
+				callback = (async () => {
+					const setupUrl = message.match(/http:\/\/127\.0\.0\.1:\d+\/setup\/[a-f0-9]+/)?.[0];
+					assert.ok(setupUrl);
+					const signal = AbortSignal.timeout(5000);
+					const form = await originalFetch(setupUrl, { signal });
+					assert.equal(form.status, 200);
+					const state = (await form.text()).match(/state=([a-f0-9]{64})/)?.[1];
+					assert.ok(state);
+					const response = await originalFetch(`${new URL(setupUrl).origin}/callback?code=test-code&state=${state}`, { signal });
+					assert.equal(response.status, 200);
+					await response.text();
+				})();
+			},
+		};
+		await assert.rejects(runSetupWizard(ui), /GitHub rejected App authentication/);
+		assert.ok(callback, "the loopback callback ran");
+		await callback;
+		assert.equal(opens, 2, "both browser opens are intercepted");
+		assert.deepEqual(requests, ["https://api.github.com/app-manifests/test-code/conversions", "https://api.github.com/app/installations"]);
+		assert.equal(readFileSync(credentialsPath(), "utf8"), original, "failed discovery does not overwrite credentials");
+	} finally {
+		fetchMock.mock.restore();
+		browserMock.mock.restore();
+		syncBuiltinESMExports();
+		for (const [key, value] of keep) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+		rmSync(dir, { recursive: true, force: true });
+	}
+	console.log("ok wizard discovery failure preserves credentials");
 }
 
 // --- committer attribution -------------------------------------------------

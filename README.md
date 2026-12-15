@@ -257,7 +257,9 @@ Prefer the file when you can: keeping the key out of the environment avoids auto
 Run `/github-app-auth status` inside Pi (no secrets are shown).
 
 - **`incomplete configuration — missing …`** — some of the three `PI_GITHUB_APP_*` variables is set but not all (a partial override hides the credential file). Either complete the set or unset them all and rely on the credential file. In this state agent `git`/`gh` fail closed with a sentinel token instead of using your personal credentials — run `/github-app-auth setup` to fix.
-- **`GitHub rejected the App JWT (HTTP 401)`** — wrong client id, wrong/stale private key, or system clock skew beyond ~1 minute.
+- **`GitHub rejected the App JWT (HTTP 401)`** or **`GitHub rejected App authentication`** during setup — check the client id, private key, and system clock, then re-run setup.
+- **`could not reach the GitHub installation API`** during setup — check network access and GitHub API availability, then re-run setup.
+- **`GitHub installation API request rejected`** during setup — check App access and GitHub API rate limits before re-running setup.
 - **`installation … not authorized or not found (HTTP 403/404)`** — the App is not installed on the target account/org, the installation id is wrong, or the App lacks the required permissions.
 - **`GitHub SSH access is blocked in agent shells`** — a remote (or a personal git `insteadOf` rule) pointed at GitHub over SSH in a form the extension could not translate; use an HTTPS remote or check your global `url.*.insteadOf` rules.
 - **`pi-github-app-unavailable` appearing as a token error** — no usable installation token is available. Check configuration first; with valid configuration, token-fetch failures are retried every 30 s. Protected agent bash does not fall back to personal credentials.

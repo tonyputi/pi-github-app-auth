@@ -418,9 +418,18 @@ export async function resolveCommitterIdentity(
 	}
 }
 
-export async function listInstallations(auth: AppAuth, apiBase: string = GITHUB_API): Promise<InstallationRef[]> {
-	const { token } = (await auth({ type: "app" })) as { token: string };
+class InstallationPermanentError extends Error {}
+
+export async function listInstallations(auth: AppAuth, apiBase: string = GITHUB_API, signal?: AbortSignal): Promise<InstallationRef[]> {
+	let token: string;
+	try {
+		({ token } = (await auth({ type: "app" })) as { token: string });
+	} catch {
+		throw new InstallationPermanentError("GitHub App authentication failed — check the App credentials and re-run /github-app-auth setup");
+	}
+	if (signal?.aborted) throw new Error("installation discovery timed out");
 	const res = await fetch(`${apiBase}/app/installations`, {
+		signal,
 		headers: {
 			Authorization: `Bearer ${token}`,
 			Accept: "application/vnd.github+json",
@@ -428,11 +437,26 @@ export async function listInstallations(auth: AppAuth, apiBase: string = GITHUB_
 			"User-Agent": "pi-github-app-auth-setup",
 		},
 	});
-	if (!res.ok) throw new Error(`could not list App installations (HTTP ${res.status}) — is the key right?`);
-	const data = (await res.json()) as Array<{ id?: unknown; account?: { login?: unknown } }>;
-	return data.flatMap((i) =>
-		typeof i.id === "number" && typeof i.account?.login === "string" ? [{ id: i.id, login: i.account.login }] : [],
+	if (!res.ok) {
+		if (res.status === 401) {
+			throw new InstallationPermanentError("GitHub rejected App authentication — check the App credentials and re-run /github-app-auth setup");
+		}
+		if (res.status === 408 || (res.status >= 500 && res.status <= 599)) throw new Error("GitHub installation API request failed");
+		throw new InstallationPermanentError("GitHub installation API request rejected — check access and rate limits, then re-run /github-app-auth setup");
+	}
+	let data: unknown;
+	try {
+		data = await res.json();
+	} catch (err) {
+		if (err instanceof SyntaxError) throw new InstallationPermanentError("unexpected GitHub installation API response — re-run /github-app-auth setup");
+		throw err;
+	}
+	if (!Array.isArray(data)) throw new InstallationPermanentError("unexpected GitHub installation API response — re-run /github-app-auth setup");
+	const found = data.flatMap((i) =>
+		i && typeof i.id === "number" && typeof i.account?.login === "string" ? [{ id: i.id, login: i.account.login }] : [],
 	);
+	if (data.length && !found.length) throw new InstallationPermanentError("GitHub installation API returned no usable installations — re-run /github-app-auth setup");
+	return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,10 +485,34 @@ function installationLabel(o: InstallationRef): string {
 }
 
 /** Poll until exactly one installation exists, or let the user pick among several. */
-async function pickInstallation(ui: WizardUI, auth: AppAuth): Promise<string> {
-	const deadline = Date.now() + INSTALL_TIMEOUT_MS;
+export async function pickInstallation(ui: WizardUI, auth: AppAuth): Promise<string> {
+	const deadline = performance.now() + INSTALL_TIMEOUT_MS;
+	let failed = false;
 	for (;;) {
-		const found = await listInstallations(auth).catch(() => [] as InstallationRef[]);
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) {
+			throw new Error(failed
+				? "could not reach the GitHub installation API — check your network and re-run /github-app-auth setup"
+				: "no installation appeared within 3 minutes — install the App, then re-run /github-app-auth setup");
+		}
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let found: InstallationRef[] = [];
+		try {
+			found = await Promise.race([
+				listInstallations(auth, GITHUB_API, controller.signal),
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error("installation discovery timed out")), remaining);
+				}),
+			]);
+			failed = false;
+		} catch (err) {
+			if (err instanceof InstallationPermanentError) throw err;
+			failed = true;
+		} finally {
+			clearTimeout(timer);
+			controller.abort(); // Non-OK responses can leave a body unread.
+		}
 		if (found.length === 1) return String(found[0].id);
 		if (found.length > 1) {
 			const picked = await ui.select("github-app-auth — several installations found, pick one", found.map(installationLabel));
@@ -473,10 +521,8 @@ async function pickInstallation(ui: WizardUI, auth: AppAuth): Promise<string> {
 			if (!chosen) throw new Error("invalid installation selection — re-run /github-app-auth setup");
 			return String(chosen.id);
 		}
-		if (Date.now() >= deadline) {
-			throw new Error("no installation appeared within 3 minutes — install the App, then re-run /github-app-auth setup");
-		}
-		await new Promise((r) => setTimeout(r, INSTALL_POLL_MS));
+		const wait = Math.min(INSTALL_POLL_MS, deadline - performance.now());
+		if (wait > 0) await new Promise((r) => setTimeout(r, wait));
 	}
 }
 
