@@ -1,11 +1,11 @@
-/** Opt-in live release gate. Mutates ONLY the dedicated private E2E repository. */
+/** Opt-in manual live test. Mutates ONLY the dedicated private E2E repository. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAuth, readConfig } from "./setup.ts";
+import { createAuth, readConfig } from "../setup.ts";
 
 /** Minimal App-identity lookup for this gate only; no guard machinery needed. */
 async function githubJson(path: string, token: string): Promise<any> {
@@ -20,7 +20,7 @@ async function githubJson(path: string, token: string): Promise<any> {
 
 assert.equal(process.env.PI_GITHUB_APP_AUTH_LIVE_TEST, "1", "Explicit opt-in required: PI_GITHUB_APP_AUTH_LIVE_TEST=1 npm run test:live");
 const repo = "tonyputi/pi-github-app-auth-e2e";
-const root = dirname(fileURLToPath(import.meta.url));
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
 // Use the installed peer's CLI, not an unrelated older `pi` earlier on PATH.
 const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "cli.js");
 const evidenceDir = mkdtempSync(join(tmpdir(), "pi-github-app-live-"));
@@ -105,4 +105,4 @@ console.log(JSON.stringify(evidence, null, 2));
 // Clean up only after every identity/review/negative assertion succeeded.
 humanApi(`repos/${repo}/pulls/${pr.number}`, "PATCH", { state: "closed" });
 for (const branch of branches) await appMutation(`git/refs/heads/${branch}`, "DELETE");
-console.log(`PASS live release gate; test PR closed, test branches deleted. Evidence: ${evidenceDir}`);
+console.log(`PASS manual live test; test PR closed, test branches deleted. Evidence: ${evidenceDir}`);

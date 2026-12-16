@@ -21,6 +21,8 @@ Give [Pi](https://pi.dev) agent-executed `git` and `gh` commands a dedicated Git
 
 ## Quick start
 
+Requires Node.js 22.19.0 or later and a compatible Pi installation.
+
 Install the extension:
 
 ```sh
@@ -266,13 +268,7 @@ Run `/github-app-auth status` inside Pi (no secrets are shown).
 
 ## Development and contributing
 
-```sh
-npm ci
-npm test
-npx tsc --noEmit
-```
-
-See [Contributing](.github/CONTRIBUTING.md) for the development workflow. Report vulnerabilities privately using the [security policy](.github/SECURITY.md), not a public issue.
+See [Contributing](.github/CONTRIBUTING.md) for the development setup and checks. Report vulnerabilities privately using the [security policy](.github/SECURITY.md), not a public issue.
 
 ## Code of conduct
 
