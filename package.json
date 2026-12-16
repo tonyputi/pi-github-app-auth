@@ -25,10 +25,12 @@
 	"files": [
 		"index.ts",
 		"setup.ts",
-		"test-live.ts",
 		"README.md",
 		"LICENSE"
 	],
+	"engines": {
+		"node": ">=22.19.0"
+	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*"
 	},
@@ -39,8 +41,9 @@
 		"typescript": "^7.0.2"
 	},
 	"scripts": {
-		"test": "node test.ts",
-		"test:live": "node test-live.ts"
+		"test": "node tests/auth.test.ts",
+		"test:live": "node tests/auth.live.ts",
+		"typecheck": "tsc --noEmit"
 	},
 	"release": {
 		"branches": [

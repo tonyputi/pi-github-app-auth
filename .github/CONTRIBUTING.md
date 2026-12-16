@@ -4,18 +4,26 @@ Thanks for taking a look! This is a small, security-focused Pi extension — the
 
 ## Development setup
 
+The extension requires Node.js 22.19.0 or later. This covers native TypeScript stripping and the current Pi peer requirement; `@octokit/auth-app` requires Node 20 or later. The locked release tool `semantic-release` requires Node 26.13 or later, so use Node 26.13 or later for the complete development and release toolchain. TypeScript 7 requires Node 16.20 or later. The Pi peer is declared with a wildcard, so check its requirements when changing its version.
+
+From a clone, run the shared checks:
+
 ```bash
-npm install   # installs the Pi peer dep (devDependency, tests only)
-npm test      # plain-assert self-checks, no framework or external network
+npm ci
+npm run typecheck
+npm test
+npm pack --dry-run
 ```
+
+`npm test` runs offline self-checks. The repository-only `npm run test:live` is a manual integration check for authentication changes, not a release gate. It requires `PI_GITHUB_APP_AUTH_LIVE_TEST=1`, configured App and human credentials, and access to the dedicated private E2E repository. It creates branches, commits, a pull request and a review there; it closes the PR and deletes branches only after all checks pass. Inspect the repository after a failure before retrying. The live test is not included in the npm package.
 
 No build step: Pi loads the TypeScript sources directly. Keep runtime code in `index.ts` (agent authentication) and `setup.ts` (configuration and setup wizard), without extra layers.
 
 ## Pull requests
 
 - Small diffs. If a change needs a wall of prose to explain, split it.
-- Pure logic (`ssh config` parsing, `insteadOf` countersinks, env assembly) gets tests in `test.ts`.
-- `npm test` must pass; update the README if user-visible behavior changes.
+- Pure logic (`ssh config` parsing, `insteadOf` countersinks, env assembly) gets tests in `tests/auth.test.ts`.
+- Run the shared checks above; update the README if user-visible behavior changes.
 - Runtime dependencies stay at one: `@octokit/auth-app` (GitHub-maintained, owns JWTs + token cache). Everything else is Node built-ins and the Pi extension API — no new runtime deps without a security review.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) in PR titles (used as commit messages when squash-merging): `fix:` patches, `feat:` bumps minor, `feat!:`/`BREAKING CHANGE:` bumps major. `docs:`, `chore:`, `test:` and friends release nothing.
 

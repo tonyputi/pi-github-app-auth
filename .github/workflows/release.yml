@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '^26.13.0' # semantic-release 26 requires Node >=26.13
       - run: npm ci
-      - run: npx tsc --noEmit
+      - run: npm run typecheck
       - run: npm test
       - run: npx semantic-release
         env:

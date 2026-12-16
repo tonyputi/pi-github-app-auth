@@ -1,6 +1,6 @@
 /**
  * Offline self-checks. No framework or external network:
- * run with `npm test` (Node 22.18+ strips types natively).
+ * run with `npm test` (Node 22.19+ strips types natively).
  */
 import assert from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import piGithubAppAuth, { _internals } from "./index.ts";
+import piGithubAppAuth, { _internals } from "../index.ts";
 import {
 	callbackCode,
 	createAuth,
@@ -29,13 +29,13 @@ import {
 	resolveCommitterIdentity,
 	runSetupWizard,
 	saveStoredCredentials,
-} from "./setup.ts";
+} from "../setup.ts";
 
 const { fetchInstallationToken, githubSshHosts, githubCountersinks, agentEnv, parseSubcommand, GITHUB_CREDENTIAL_HELPER, GH_SENTINEL } = _internals;
 
 // --- release configuration ------------------------------------------------
 {
-	const { release } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+	const { release } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 	assert.deepEqual(release.plugins, [
 		"@semantic-release/commit-analyzer",
 		"@semantic-release/release-notes-generator",
